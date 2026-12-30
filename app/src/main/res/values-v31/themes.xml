@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Suppress Android 12+ separate logo-only system splash so only the custom SplashOverlay (logo + developer credit) shows before Home -->
+    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#0A0E14</item>
+        <item name="android:windowSplashScreenBackground">#0A0E14</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>

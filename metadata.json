@@ -1,0 +1,8 @@
+{
+  "name": "Remix FX Rajon Rs Ai Signal Bot",
+  "description": "Compact dark-theme Forex, Gold, Crypto, Oil, and Pocket Option live market scanner with UP, DOWN, and WAIT directions, expiry countdown, live charts, and alerts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -736,19 +736,18 @@ fun formatIndicator(value: Double?, decimals: Int = 2): String {
     return String.format(Locale.US, "%.${decimals}f", value)
 }
 
-private val MALAYSIA_TIMEZONE: TimeZone = TimeZone.getTimeZone("Asia/Kuala_Lumpur")
 private val UTC_TIMEZONE: TimeZone = TimeZone.getTimeZone("UTC")
 
 fun formatClock(millis: Long = System.currentTimeMillis()): String {
     val sdf = SimpleDateFormat("hh:mm:ss a", Locale.US)
-    sdf.timeZone = MALAYSIA_TIMEZONE
+    sdf.timeZone = TimeZone.getDefault()
     return sdf.format(Date(millis))
 }
 
 fun formatShortTime(millis: Long): String {
     if (millis <= 0L) return "--:--:--"
     val sdf = SimpleDateFormat("h:mm:ss a", Locale.US)
-    sdf.timeZone = MALAYSIA_TIMEZONE
+    sdf.timeZone = TimeZone.getDefault()
     return sdf.format(Date(millis))
 }
 
@@ -788,7 +787,7 @@ fun formatCandleDisplayTime(datetime: String, timeframe: Timeframe): String {
         else -> "HH:mm"
     }
     return SimpleDateFormat(pattern, Locale.US).apply {
-        timeZone = MALAYSIA_TIMEZONE
+        timeZone = TimeZone.getDefault()
     }.format(Date(millis))
 }
 

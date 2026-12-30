@@ -384,7 +384,23 @@ fun LiveCandleChartCard(
                         }
                     }
 
-                    val displayMinMax = remember(visibleCandles, visibleEma9, visibleEma21, visibleEma200, livePrice, isViewingLatest) {
+                    val hasActiveSignalLevels = snapshot.hasData &&
+                        (snapshot.signal == SignalType.BUY || snapshot.signal == SignalType.SELL)
+                    val activeSignalEntry = if (hasActiveSignalLevels) snapshot.entry?.takeIf { it > 0.0 } else null
+                    val activeSignalTp = if (activeSignalEntry != null) snapshot.tp?.takeIf { it > 0.0 } else null
+                    val activeSignalSl = if (activeSignalEntry != null) snapshot.sl?.takeIf { it > 0.0 } else null
+
+                    val displayMinMax = remember(
+                        visibleCandles,
+                        visibleEma9,
+                        visibleEma21,
+                        visibleEma200,
+                        livePrice,
+                        isViewingLatest,
+                        activeSignalEntry,
+                        activeSignalTp,
+                        activeSignalSl,
+                    ) {
                         var lo = Double.MAX_VALUE
                         var hi = -Double.MAX_VALUE
                         visibleCandles.forEach { c ->
@@ -398,6 +414,15 @@ fun LiveCandleChartCard(
                         visibleEma9.forEach { if (!it.isNaN()) { lo = min(lo, it); hi = max(hi, it) } }
                         visibleEma21.forEach { if (!it.isNaN()) { lo = min(lo, it); hi = max(hi, it) } }
                         visibleEma200.forEach { if (!it.isNaN()) { lo = min(lo, it); hi = max(hi, it) } }
+                        if (isViewingLatest && activeSignalEntry != null && lo != Double.MAX_VALUE && hi > lo) {
+                            val candleSpan = hi - lo
+                            listOfNotNull(activeSignalEntry, activeSignalTp, activeSignalSl).forEach { lvl ->
+                                if (livePrice <= 0.0 || abs(lvl - livePrice) <= candleSpan * 3.5) {
+                                    lo = min(lo, lvl)
+                                    hi = max(hi, lvl)
+                                }
+                            }
+                        }
                         if (lo == Double.MAX_VALUE || hi <= lo) {
                             val ref = if (livePrice > 0.0) livePrice else 1.0
                             (ref * 0.995) to (ref * 1.005)
@@ -796,6 +821,173 @@ fun LiveCandleChartCard(
                                         end = Offset(w, py),
                                         strokeWidth = 1.4f,
                                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
+                                    )
+                                }
+                            }
+
+                            // Active Signal ENTRY / TP / SL marks directly on the candle chart
+                            if (activeSignalEntry != null) {
+                                val entryY = yFor(activeSignalEntry)
+                                val zoneStartX = if (totalCount > 0) {
+                                    xForIndex((totalCount - 6).coerceAtLeast(0)).coerceIn(0f, w * 0.72f)
+                                } else {
+                                    w * 0.58f
+                                }
+                                val zoneWidth = (w - zoneStartX).coerceAtLeast(0f)
+
+                                // Shaded Target (TP) zone — green tint
+                                if (activeSignalTp != null && zoneWidth > 0f) {
+                                    val tpY = yFor(activeSignalTp)
+                                    val topZ = min(entryY, tpY).coerceIn(0f, h)
+                                    val botZ = max(entryY, tpY).coerceIn(0f, h)
+                                    if (botZ > topZ) {
+                                        drawRect(
+                                            color = BuyLight.copy(alpha = 0.11f),
+                                            topLeft = Offset(zoneStartX, topZ),
+                                            size = Size(zoneWidth, botZ - topZ),
+                                        )
+                                    }
+                                }
+
+                                // Shaded Risk (SL) zone — red tint
+                                if (activeSignalSl != null && zoneWidth > 0f) {
+                                    val slY = yFor(activeSignalSl)
+                                    val topZ = min(entryY, slY).coerceIn(0f, h)
+                                    val botZ = max(entryY, slY).coerceIn(0f, h)
+                                    if (botZ > topZ) {
+                                        drawRect(
+                                            color = SellLight.copy(alpha = 0.11f),
+                                            topLeft = Offset(zoneStartX, topZ),
+                                            size = Size(zoneWidth, botZ - topZ),
+                                        )
+                                    }
+                                }
+
+                                class LevelMark(
+                                    val label: String,
+                                    val rawY: Float,
+                                    val strokeColor: Color,
+                                    val pillBg: Color,
+                                    val textColor: Color,
+                                    val dash: FloatArray,
+                                    val strokeW: Float,
+                                )
+
+                                val marks = buildList {
+                                    if (activeSignalTp != null) {
+                                        add(
+                                            LevelMark(
+                                                label = "TP ${formatPrice(activeSignalTp, symbol)}",
+                                                rawY = yFor(activeSignalTp),
+                                                strokeColor = BuyLight,
+                                                pillBg = BuyDeep,
+                                                textColor = Color.White,
+                                                dash = floatArrayOf(10f, 5f),
+                                                strokeW = 2.0f,
+                                            )
+                                        )
+                                    }
+                                    add(
+                                        LevelMark(
+                                            label = "ENTRY ${formatPrice(activeSignalEntry, symbol)}",
+                                            rawY = entryY,
+                                            strokeColor = GoldAccent,
+                                            pillBg = ObsidianBg.copy(alpha = 0.94f),
+                                            textColor = GoldAccent,
+                                            dash = floatArrayOf(6f, 4f),
+                                            strokeW = 1.6f,
+                                        )
+                                    )
+                                    if (activeSignalSl != null) {
+                                        add(
+                                            LevelMark(
+                                                label = "SL ${formatPrice(activeSignalSl, symbol)}",
+                                                rawY = yFor(activeSignalSl),
+                                                strokeColor = SellLight,
+                                                pillBg = SellDeep,
+                                                textColor = Color.White,
+                                                dash = floatArrayOf(10f, 5f),
+                                                strokeW = 2.0f,
+                                            )
+                                        )
+                                    }
+                                }
+
+                                // Draw horizontal dashed lines + anchor dot on the active candle
+                                marks.forEach { mark ->
+                                    if (mark.rawY in -2f..(h + 2f)) {
+                                        drawLine(
+                                            color = mark.strokeColor.copy(alpha = 0.92f),
+                                            start = Offset(0f, mark.rawY),
+                                            end = Offset(w, mark.rawY),
+                                            strokeWidth = mark.strokeW,
+                                            pathEffect = PathEffect.dashPathEffect(mark.dash, 0f),
+                                        )
+                                    }
+                                }
+                                if (totalCount > 0 && entryY in 0f..h) {
+                                    val anchorX = xForIndex(totalCount - 1).coerceIn(4f, w - 4f)
+                                    drawCircle(
+                                        color = ObsidianBg,
+                                        radius = 5.5.dp.toPx(),
+                                        center = Offset(anchorX, entryY),
+                                    )
+                                    drawCircle(
+                                        color = GoldAccent,
+                                        radius = 3.6.dp.toPx(),
+                                        center = Offset(anchorX, entryY),
+                                    )
+                                }
+
+                                // Draw crisp left-edge price pills with vertical collision nudge
+                                val padH = 4.dp.toPx()
+                                val padV = 1.6.dp.toPx()
+                                val pillCorner = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                                val sortedMarks = marks.sortedBy { it.rawY }
+                                val placedTops = mutableListOf<Float>()
+                                val placedHeights = mutableListOf<Float>()
+                                sortedMarks.forEach { mark ->
+                                    val displayLabel = when {
+                                        mark.rawY < 0f -> "▲ ${mark.label}"
+                                        mark.rawY > h -> "▼ ${mark.label}"
+                                        else -> mark.label
+                                    }
+                                    val measured = textMeasurer.measure(
+                                        text = displayLabel,
+                                        style = TextStyle(
+                                            fontSize = 8.2.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = mark.textColor,
+                                        ),
+                                    )
+                                    val pillW = measured.size.width + padH * 2f
+                                    val pillH = measured.size.height + padV * 2f
+                                    var pillTop = (mark.rawY - pillH / 2f).coerceIn(2.dp.toPx(), (h - pillH - 2.dp.toPx()).coerceAtLeast(2.dp.toPx()))
+                                    for (idx in placedTops.indices) {
+                                        val prevBottom = placedTops[idx] + placedHeights[idx] + 2.dp.toPx()
+                                        if (pillTop < prevBottom && pillTop + pillH > placedTops[idx]) {
+                                            pillTop = prevBottom.coerceAtMost((h - pillH - 2.dp.toPx()).coerceAtLeast(2.dp.toPx()))
+                                        }
+                                    }
+                                    placedTops.add(pillTop)
+                                    placedHeights.add(pillH)
+                                    val pillLeft = 4.dp.toPx()
+                                    drawRoundRect(
+                                        color = mark.pillBg,
+                                        topLeft = Offset(pillLeft, pillTop),
+                                        size = Size(pillW, pillH),
+                                        cornerRadius = pillCorner,
+                                    )
+                                    drawRoundRect(
+                                        color = mark.strokeColor.copy(alpha = 0.9f),
+                                        topLeft = Offset(pillLeft, pillTop),
+                                        size = Size(pillW, pillH),
+                                        cornerRadius = pillCorner,
+                                        style = Stroke(width = 0.9.dp.toPx()),
+                                    )
+                                    drawText(
+                                        textLayoutResult = measured,
+                                        topLeft = Offset(pillLeft + padH, pillTop + padV),
                                     )
                                 }
                             }
@@ -1614,7 +1806,7 @@ fun LiveCandleChartCard(
                 }
             }
 
-            // Compact Forex candle time strip synced to visible candles (Malaysia time)
+            // Compact Forex candle time strip synced to visible candles (device local time)
             if (visibleCandles.isNotEmpty()) {
                 val midCandle = visibleCandles[visibleCandles.size / 2]
                 Row(

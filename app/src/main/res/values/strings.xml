@@ -38,12 +38,12 @@
     <string name="label_pin_title">Enter 6-Digit PIN to Unlock</string>
     <string name="label_pin_error">Wrong PIN. Try again.</string>
     <string name="label_po_scanner_title">FX &amp; PO &amp; Quotex Scanner</string>
-    <string name="label_po_markets_btn">PO MARKETS</string>
-    <string name="label_po_markets_title">Pocket Option Markets</string>
+    <string name="label_po_markets_btn">ALL REAL MARKETS</string>
+    <string name="label_po_markets_title">All Real Markets</string>
     <string name="label_po_markets_subtitle">Live real markets only (Twelve Data / TradingView / Yahoo) • No fake OTC feeds</string>
     <string name="cd_expiry_timer">Candle expiry countdown</string>
-    <string name="cd_open_po_markets">Open Pocket Option markets</string>
-    <string name="cd_close_po_markets">Close Pocket Option markets</string>
+    <string name="cd_open_po_markets">Open all real markets</string>
+    <string name="cd_close_po_markets">Close all real markets</string>
     <string name="label_screen_scan_btn">SCREEN SCAN</string>
     <string name="label_screen_scan_active">SCANNING ON</string>
     <string name="label_screen_scan_title">Floating Screen Scanner</string>

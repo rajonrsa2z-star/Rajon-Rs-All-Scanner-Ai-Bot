@@ -424,12 +424,20 @@ class ScoreBarAndRepositoryTest {
     }
 
     @Test
-    fun candleTimesParseUtcAndConvertToMalaysiaTime() {
-        // 2026-12-22 12:40:00 UTC -> 20:40 MYT (UTC+8)
+    fun candleTimesParseUtcAndConvertToDeviceTime() {
+        // 2026-12-22 12:40:00 UTC -> 18:40 BDT (UTC+6) / 20:40 MYT (UTC+8)
         val utcMs = com.example.data.parseCandleUtcMillis("2026-12-22 12:40:00")
         assertNotNull(utcMs)
-        assertEquals("20:40", com.example.data.formatCandleDisplayTime("2026-12-22 12:40:00", Timeframe.M5))
-        // Bucket alignment preserves exact 5m / 4h boundaries
+        val originalTz = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Dhaka"))
+            assertEquals("18:40", com.example.data.formatCandleDisplayTime("2026-12-22 12:40:00", Timeframe.M5))
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kuala_Lumpur"))
+            assertEquals("20:40", com.example.data.formatCandleDisplayTime("2026-12-22 12:40:00", Timeframe.M5))
+        } finally {
+            java.util.TimeZone.setDefault(originalTz)
+        }
+        // Bucket alignment preserves exact UTC 5m / 4h boundaries
         assertEquals(utcMs!!, com.example.data.candleBucketStartMillis(utcMs + 45_000L, Timeframe.M5))
         val h4Ms = com.example.data.candleBucketStartMillis(utcMs, Timeframe.H4)
         assertEquals("2026-12-22 12:00:00", com.example.data.formatCandleUtcDatetime(h4Ms, Timeframe.H4))

@@ -1,5 +1,8 @@
 package com.example.service
 
+import android.animation.ArgbEvaluator
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -28,11 +31,15 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Display
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.LinearLayout
+import kotlin.random.Random
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
@@ -49,6 +56,7 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Foreground MediaProjection service that renders a draggable obsidian floating
@@ -76,6 +84,11 @@ class ScreenScannerService : Service() {
     @Volatile
     private var isPaused = false
     private var isCollapsed = false
+    private var overlayScale = DEFAULT_OVERLAY_SCALE
+    private var lastAccentColor = COLOR_GOLD
+    private var lastBadgeColor = COLOR_WAIT
+    private var lastDotColor = COLOR_WAIT
+    private var isPinching = false
     @Volatile
     private var forceManualScan = false
     private var lastAnalyzedAtMs = 0L
@@ -84,9 +97,17 @@ class ScreenScannerService : Service() {
     private var overlayRoot: LinearLayout? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var expandedRow: LinearLayout? = null
+    private var splitRowView: LinearLayout? = null
+    private var infoRowView: LinearLayout? = null
+    private var brandRowView: LinearLayout? = null
+    private var topSpacerView: View? = null
+    private var bottomSpacerView: View? = null
     private var statusDot: View? = null
     private var directionBadge: TextView? = null
     private var scoreText: TextView? = null
+    private var fxPrefixText: TextView? = null
+    private var brandRajonText: TextView? = null
+    private var aiBotSuffixText: TextView? = null
     private var statusText: TextView? = null
     private var downPctText: TextView? = null
     private var upPctText: TextView? = null
@@ -96,6 +117,44 @@ class ScreenScannerService : Service() {
     private var pauseBtn: TextView? = null
     private var collapseBtn: TextView? = null
     private var closeBtn: TextView? = null
+
+    // Collapsible manual zoom bar (hidden by default so box stays tiny)
+    private var zoomBar: LinearLayout? = null
+    private var zoomMinusBtn: TextView? = null
+    private var zoomPctBtn: TextView? = null
+    private var zoomPlusBtn: TextView? = null
+    private var zoomDoneBtn: TextView? = null
+    private var scaleDetector: ScaleGestureDetector? = null
+    private var gestureDetector: GestureDetector? = null
+    private val hideZoomBarRunnable = Runnable { hideZoomBar() }
+
+    // Overlay animations (gentle slow glaze/bounce + FX Rajon Rs glow/bounce)
+    private val overlayAnimators = mutableListOf<android.animation.Animator>()
+    private var currentBrandColor: Int = BRIGHT_PALETTE.first()
+    private var brandColorIndex: Int = 0
+    private var brandColorAnimator: ValueAnimator? = null
+    private val brandColorCycleRunnable = object : Runnable {
+        override fun run() {
+            val tv = brandRajonText ?: return
+            var next = Random.nextInt(BRIGHT_PALETTE.size)
+            if (next == brandColorIndex) next = (next + 1) % BRIGHT_PALETTE.size
+            val fromColor = currentBrandColor
+            val toColor = BRIGHT_PALETTE[next]
+            brandColorIndex = next
+            brandColorAnimator?.cancel()
+            brandColorAnimator = ValueAnimator.ofObject(ArgbEvaluator(), fromColor, toColor).apply {
+                duration = 420L
+                addUpdateListener { anim ->
+                    val c = anim.animatedValue as Int
+                    currentBrandColor = c
+                    tv.setTextColor(c)
+                    tv.setShadowLayer(sDp(4).toFloat(), 0f, 0f, c)
+                }
+                start()
+            }
+            mainHandler.postDelayed(this, 780L)
+        }
+    }
 
     // Reusable pixel buffer (also retained for instant manual scan when chart is static)
     private var pixelBuffer: IntArray = IntArray(0)
@@ -123,6 +182,9 @@ class ScreenScannerService : Service() {
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(WindowManager::class.java)
+        overlayScale = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getFloat(KEY_OVERLAY_SCALE, DEFAULT_OVERLAY_SCALE)
+            .coerceIn(MIN_OVERLAY_SCALE, MAX_OVERLAY_SCALE)
         ensureNotificationChannel()
     }
 
@@ -345,7 +407,7 @@ class ScreenScannerService : Service() {
                     bearishPct = 50,
                     trendLabel = "NO CHART",
                     candleColumnsDetected = 0,
-                    statusMessage = "Open Pocket Option",
+                    statusMessage = "FX Rajon Rs Ai Bot",
                     timestampMillis = now,
                 )
                 ScreenScannerBus.publishResult(idleResult)
@@ -445,7 +507,7 @@ class ScreenScannerService : Service() {
                     bearishPct = 50,
                     trendLabel = "NO CHART",
                     candleColumnsDetected = 0,
-                    statusMessage = "Open Pocket Option",
+                    statusMessage = "FX Rajon Rs Ai Bot",
                     timestampMillis = System.currentTimeMillis(),
                 )
                 ScreenScannerBus.publishResult(idleResult)
@@ -507,8 +569,8 @@ class ScreenScannerService : Service() {
             } else if (params != null) {
                 rawLeft = params.x
                 rawTop = params.y
-                rawW = dp(240)
-                rawH = dp(90)
+                rawW = dp(176)
+                rawH = dp(64)
             } else {
                 return null
             }
@@ -545,23 +607,146 @@ class ScreenScannerService : Service() {
         }
         overlayParams = params
 
-        val root = LinearLayout(this).apply {
+        lastAccentColor = COLOR_GOLD
+        scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    isPinching = true
+                    showZoomBarTemporarily()
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val next = (overlayScale * detector.scaleFactor)
+                        .coerceIn(MIN_OVERLAY_SCALE, MAX_OVERLAY_SCALE)
+                    if (abs(next - overlayScale) > 0.005f) {
+                        overlayScale = next
+                        applyOverlayScale(restartBounce = false)
+                        showZoomBarTemporarily()
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    isPinching = false
+                    persistOverlayScale()
+                    applyOverlayScale(restartBounce = true)
+                    scheduleHideZoomBar()
+                }
+            },
+        )
+
+        val root = object : LinearLayout(this) {
+            private fun measureRowNaturalWidth(row: LinearLayout): Int {
+                var sum = row.paddingLeft + row.paddingRight
+                val anySpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                for (i in 0 until row.childCount) {
+                    val c = row.getChildAt(i)
+                    if (c.visibility == View.GONE) continue
+                    val lp = c.layoutParams as LinearLayout.LayoutParams
+                    val wSpec = if (lp.width > 0) {
+                        MeasureSpec.makeMeasureSpec(lp.width, MeasureSpec.EXACTLY)
+                    } else {
+                        anySpec
+                    }
+                    c.measure(wSpec, anySpec)
+                    val mStart = if (lp.isMarginRelative) lp.marginStart else lp.leftMargin
+                    val mEnd = if (lp.isMarginRelative) lp.marginEnd else lp.rightMargin
+                    sum += c.measuredWidth + mStart + mEnd
+                }
+                return sum
+            }
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                scaleDetector?.onTouchEvent(ev)
+                if (ev.pointerCount >= 2 || isPinching) {
+                    if (!isPinching) {
+                        isPinching = true
+                        showZoomBarTemporarily()
+                    }
+                    return true
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (isPinching || event.pointerCount >= 2) {
+                    scaleDetector?.onTouchEvent(event)
+                    if (event.actionMasked == MotionEvent.ACTION_UP ||
+                        event.actionMasked == MotionEvent.ACTION_CANCEL
+                    ) {
+                        if (isPinching) {
+                            isPinching = false
+                            persistOverlayScale()
+                            applyOverlayScale(restartBounce = true)
+                            scheduleHideZoomBar()
+                        }
+                    }
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val padH = paddingLeft + paddingRight
+                val parentMaxW = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+                    Int.MAX_VALUE / 2
+                } else {
+                    (MeasureSpec.getSize(widthMeasureSpec) - padH).coerceAtLeast(0)
+                }
+                var maxChildW = 0
+                for (i in 0 until childCount) {
+                    val child = getChildAt(i)
+                    if (child.visibility == View.GONE) continue
+                    val w = if (child is LinearLayout && child.orientation == VERTICAL) {
+                        var innerMax = 0
+                        for (j in 0 until child.childCount) {
+                            val sub = child.getChildAt(j)
+                            if (sub.visibility == View.GONE) continue
+                            if (sub is LinearLayout && sub.orientation == HORIZONTAL) {
+                                innerMax = max(innerMax, measureRowNaturalWidth(sub))
+                            }
+                        }
+                        innerMax + child.paddingLeft + child.paddingRight
+                    } else if (child is LinearLayout) {
+                        measureRowNaturalWidth(child)
+                    } else {
+                        0
+                    }
+                    maxChildW = max(maxChildW, w)
+                }
+                val targetW = maxChildW.coerceAtMost(parentMaxW) + padH
+                super.onMeasure(
+                    MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
+                    heightMeasureSpec,
+                )
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(COLOR_OBSIDIAN, COLOR_GOLD, dp(10).toFloat(), dp(1.2f))
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            elevation = dp(8).toFloat()
+            clipChildren = false
+            clipToPadding = false
+            background = roundedBg(COLOR_OBSIDIAN, lastAccentColor, sDp(7).toFloat(), sDp(1))
+            setPadding(sDp(6), sDp(4), sDp(6), sDp(4))
+            elevation = sDp(6).toFloat()
         }
 
-        // Top row: Live dot + UP/DOWN/WAIT badge + confidence + mini controls
+        // Top row: Live dot + UP/DOWN/WAIT badge + confidence | spacer | mini controls
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
 
         val dot = View(this).apply {
-            val size = dp(8)
+            val size = dp(6)
             layoutParams = LinearLayout.LayoutParams(size, size).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(4)
             }
             background = roundedBg(COLOR_WAIT, Color.TRANSPARENT, size / 2f, 0)
         }
@@ -570,19 +755,19 @@ class ScreenScannerService : Service() {
         val badge = TextView(this).apply {
             text = "WAIT"
             setTextColor(COLOR_OBSIDIAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE.let { Typeface.create(it, Typeface.BOLD) }
-            background = roundedBg(COLOR_WAIT, Color.TRANSPARENT, dp(5).toFloat(), 0)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = roundedBg(COLOR_WAIT, Color.TRANSPARENT, dp(3).toFloat(), 0)
+            setPadding(dp(5), dp(1), dp(5), dp(1))
         }
         directionBadge = badge
 
         val score = TextView(this).apply {
             text = "--%"
             setTextColor(COLOR_TEXT_PRIMARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE.let { Typeface.create(it, Typeface.BOLD) }
-            setPadding(dp(7), 0, dp(6), 0)
+            setPadding(dp(4), 0, dp(2), 0)
         }
         scoreText = score
 
@@ -590,7 +775,7 @@ class ScreenScannerService : Service() {
             triggerManualScan()
         }.apply {
             setTextColor(COLOR_GOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             contentDescription = "Scan now"
         }
         scanNowTopBtn = scanTop
@@ -606,21 +791,29 @@ class ScreenScannerService : Service() {
         close.setTextColor(COLOR_SELL)
         closeBtn = close
 
+        val topSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(sDp(6), 1, 1f)
+        }
+        topSpacerView = topSpacer
+
         topRow.addView(dot)
         topRow.addView(badge)
         topRow.addView(score)
+        topRow.addView(topSpacer)
         topRow.addView(scanTop)
         topRow.addView(collapse)
         topRow.addView(close)
 
-        // Expanded details row: status + SCAN + PAUSE buttons + split sentiment bar
+        // Expanded details row: split sentiment bar + FX Rajon Rs Ai Bot + SCAN + PAUSE
         val details = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(5)
+                topMargin = sDp(2)
             }
         }
 
@@ -632,16 +825,17 @@ class ScreenScannerService : Service() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                bottomMargin = dp(5)
+                bottomMargin = sDp(3)
             }
         }
+        splitRowView = splitRow
 
         val downPct = TextView(this).apply {
             text = "--% DOWN"
             setTextColor(COLOR_SELL)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(8.0f))
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(0, 0, dp(6), 0)
+            setPadding(0, 0, sDp(4), 0)
         }
         downPctText = downPct
 
@@ -649,8 +843,8 @@ class ScreenScannerService : Service() {
             max = 100
             progress = 50
             layoutParams = LinearLayout.LayoutParams(
-                0,
-                dp(6),
+                sDp(54),
+                sDp(5),
                 1f,
             )
             progressDrawable = buildSplitBarDrawable()
@@ -660,9 +854,9 @@ class ScreenScannerService : Service() {
         val upPct = TextView(this).apply {
             text = "UP --%"
             setTextColor(COLOR_BUY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(8.0f))
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(6), 0, 0, 0)
+            setPadding(sDp(4), 0, 0, 0)
         }
         upPctText = upPct
 
@@ -673,31 +867,95 @@ class ScreenScannerService : Service() {
         val infoRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = sDp(1)
+            }
         }
+        infoRowView = infoRow
 
-        val status = TextView(this).apply {
-            text = if (ScreenScannerBus.isOwnAppVisible) "Open Pocket Option" else "Auto 1s • ready"
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f)
-            typeface = Typeface.MONOSPACE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        // Branded "FX  Rajon Rs  Ai Bot" compact label matching Top Bar glow + bounce
+        val brandRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(sDp(1), 0, sDp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        brandRowView = brandRow
+
+        val fxPrefix = TextView(this).apply {
+            text = "FX"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.2f))
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
-        }
-        statusText = status
-
-        val scanBtn = TextView(this).apply {
-            text = "SCAN"
-            setTextColor(COLOR_OBSIDIAN)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            background = roundedBg(COLOR_GOLD, Color.TRANSPARENT, dp(4).toFloat(), 0)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginStart = dp(5)
-                marginEnd = dp(5)
+                marginEnd = sDp(2.5f)
+            }
+        }
+        fxPrefixText = fxPrefix
+
+        val rajonText = TextView(this).apply {
+            text = "Rajon Rs"
+            setTextColor(BRIGHT_PALETTE.first())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.6f))
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setShadowLayer(sDp(4).toFloat(), 0f, 0f, BRIGHT_PALETTE.first())
+            maxLines = 1
+        }
+        brandRajonText = rajonText
+
+        val aiBotSuffix = TextView(this).apply {
+            text = "Ai Bot"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.0f))
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = sDp(2.5f)
+            }
+        }
+        aiBotSuffixText = aiBotSuffix
+
+        brandRow.addView(fxPrefix)
+        brandRow.addView(rajonText)
+        brandRow.addView(aiBotSuffix)
+
+        val bottomSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(sDp(5), 1, 1f)
+        }
+        bottomSpacerView = bottomSpacer
+
+        // Kept offscreen/null so existing statusText writes never overwrite "FX Rajon Rs Ai Bot"
+        statusText = null
+
+        val scanBtn = TextView(this).apply {
+            text = "SCAN"
+            setTextColor(COLOR_OBSIDIAN)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.4f))
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            background = roundedBg(COLOR_GOLD, Color.TRANSPARENT, sDp(3).toFloat(), 0)
+            setPadding(sDp(5), sDp(2), sDp(5), sDp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginEnd = sDp(4)
             }
             setOnClickListener { triggerManualScan() }
         }
@@ -706,15 +964,64 @@ class ScreenScannerService : Service() {
         val pause = TextView(this).apply {
             text = "PAUSE"
             setTextColor(COLOR_GOLD)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.4f))
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            background = roundedBg(COLOR_GRAPHITE, COLOR_GOLD_DIM, dp(4).toFloat(), dp(1))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundedBg(COLOR_GRAPHITE, COLOR_GOLD_DIM, sDp(3).toFloat(), sDp(1))
+            setPadding(sDp(5), sDp(2), sDp(5), sDp(2))
             setOnClickListener { togglePause() }
         }
         pauseBtn = pause
 
-        infoRow.addView(status)
+        // Slim collapsible zoom bar: double-tap overlay or pinch to reveal
+        val zBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(3)
+            }
+        }
+        val zMinus = makeZoomChip("−", COLOR_GOLD, COLOR_GRAPHITE) {
+            adjustZoomBy(-ZOOM_STEP)
+        }.apply {
+            contentDescription = "Zoom out"
+        }
+        val zPct = makeZoomChip("${(overlayScale * 100f).roundToInt()}%", COLOR_TEXT_PRIMARY, COLOR_OBSIDIAN) {
+            setOverlayScale(DEFAULT_OVERLAY_SCALE)
+        }.apply {
+            contentDescription = "Reset zoom to 100%"
+        }
+        val zPlus = makeZoomChip("+", COLOR_GOLD, COLOR_GRAPHITE) {
+            adjustZoomBy(ZOOM_STEP)
+        }.apply {
+            contentDescription = "Zoom in"
+        }
+        val zDone = makeZoomChip("✓", COLOR_OBSIDIAN, COLOR_GOLD) {
+            hideZoomBar()
+        }.apply {
+            contentDescription = "Hide zoom bar"
+        }
+        val zSpacerL = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+        val zSpacerR = View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) }
+
+        zBar.addView(zSpacerL)
+        zBar.addView(zMinus)
+        zBar.addView(zPct)
+        zBar.addView(zPlus)
+        zBar.addView(zDone)
+        zBar.addView(zSpacerR)
+
+        zoomBar = zBar
+        zoomMinusBtn = zMinus
+        zoomPctBtn = zPct
+        zoomPlusBtn = zPlus
+        zoomDoneBtn = zDone
+
+        infoRow.addView(brandRow)
+        infoRow.addView(bottomSpacer)
         infoRow.addView(scanBtn)
         infoRow.addView(pause)
         details.addView(splitRow)
@@ -723,29 +1030,347 @@ class ScreenScannerService : Service() {
 
         root.addView(topRow)
         root.addView(details)
+        root.addView(zBar)
 
         attachDragListener(root, params)
         overlayRoot = root
+        applyOverlayScale(restartBounce = false)
 
         runCatching {
             wm.addView(root, params)
+            startOverlayAnimations()
         }.onFailure {
             ScreenScannerBus.setRunning(false, "Overlay blocked by system")
             stopScannerAndSelf("Overlay blocked by system")
         }
     }
 
+    private fun startOverlayAnimations() {
+        stopOverlayAnimations()
+
+        startBounceAnimators()
+
+        brandRajonText?.let {
+            brandColorIndex = 0
+            currentBrandColor = BRIGHT_PALETTE.first()
+            mainHandler.removeCallbacks(brandColorCycleRunnable)
+            mainHandler.postDelayed(brandColorCycleRunnable, 650L)
+        }
+    }
+
+    private fun startBounceAnimators() {
+        overlayAnimators.forEach { it.cancel() }
+        overlayAnimators.clear()
+
+        // 1. Slow, calm bounce + subtle soft glaze pulse on WAIT / UP / DOWN badge
+        directionBadge?.let { badge ->
+            val bobPx = sDp(1.5f).toFloat()
+            val badgeBounce = ObjectAnimator.ofFloat(badge, View.TRANSLATION_Y, -bobPx, bobPx).apply {
+                duration = 1_350L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+            val badgeAlpha = ObjectAnimator.ofFloat(badge, View.ALPHA, 0.84f, 1.0f).apply {
+                duration = 1_500L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+            val badgeScaleX = ObjectAnimator.ofFloat(badge, View.SCALE_X, 0.985f, 1.03f).apply {
+                duration = 1_500L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+            val badgeScaleY = ObjectAnimator.ofFloat(badge, View.SCALE_Y, 0.985f, 1.03f).apply {
+                duration = 1_500L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+            overlayAnimators.add(badgeBounce)
+            overlayAnimators.add(badgeAlpha)
+            overlayAnimators.add(badgeScaleX)
+            overlayAnimators.add(badgeScaleY)
+        }
+
+        // 2. "Rajon Rs" gentle bounce matching the Top Bar
+        brandRajonText?.let { tv ->
+            val rajonBobPx = sDp(1.8f).toFloat()
+            val rajonBounce = ObjectAnimator.ofFloat(tv, View.TRANSLATION_Y, -rajonBobPx, rajonBobPx).apply {
+                duration = 620L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                interpolator = AccelerateDecelerateInterpolator()
+                start()
+            }
+            overlayAnimators.add(rajonBounce)
+        }
+    }
+
+    private fun stopOverlayAnimations() {
+        mainHandler.removeCallbacks(brandColorCycleRunnable)
+        mainHandler.removeCallbacks(hideZoomBarRunnable)
+        brandColorAnimator?.cancel()
+        brandColorAnimator = null
+        overlayAnimators.forEach { it.cancel() }
+        overlayAnimators.clear()
+    }
+
     private fun makeMiniButton(label: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(11.5f))
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minWidth = dp(28)
-            minHeight = dp(28)
-            setPadding(dp(5), dp(2), dp(5), dp(2))
+            minWidth = sDp(20)
+            minHeight = sDp(20)
+            setPadding(sDp(2), sDp(1), sDp(2), sDp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = sDp(2)
+            }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeZoomChip(
+        label: String,
+        textColor: Int,
+        bgColor: Int,
+        onClick: () -> Unit,
+    ): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minWidth = dp(24)
+            minHeight = dp(20)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = roundedBg(bgColor, COLOR_GOLD_DIM, dp(3).toFloat(), dp(0.8f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun adjustZoomBy(delta: Float) {
+        setOverlayScale(overlayScale + delta)
+    }
+
+    private fun setOverlayScale(target: Float) {
+        overlayScale = target.coerceIn(MIN_OVERLAY_SCALE, MAX_OVERLAY_SCALE)
+        persistOverlayScale()
+        applyOverlayScale(restartBounce = true)
+        showZoomBarTemporarily()
+    }
+
+    private fun persistOverlayScale() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_OVERLAY_SCALE, overlayScale)
+            .apply()
+    }
+
+    private fun applyOverlayScale(restartBounce: Boolean) {
+        val root = overlayRoot ?: return
+        root.background = roundedBg(COLOR_OBSIDIAN, lastAccentColor, sDp(7).toFloat(), sDp(1))
+        root.setPadding(sDp(6), sDp(4), sDp(6), sDp(4))
+        root.elevation = sDp(6).toFloat()
+
+        statusDot?.let { dot ->
+            val size = sDp(6)
+            (dot.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = size
+                height = size
+                marginEnd = sDp(4)
+                dot.layoutParams = this
+            }
+            dot.background = roundedBg(lastDotColor, Color.TRANSPARENT, size / 2f, 0)
+        }
+
+        directionBadge?.let { badge ->
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(10f))
+            badge.background = roundedBg(lastBadgeColor, Color.TRANSPARENT, sDp(3).toFloat(), 0)
+            badge.setPadding(sDp(5), sDp(1), sDp(5), sDp(1))
+        }
+
+        scoreText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(9.5f))
+            tv.setPadding(sDp(4), 0, sDp(2), 0)
+        }
+
+        listOf(scanNowTopBtn, collapseBtn, closeBtn).forEachIndexed { idx, btn ->
+            btn ?: return@forEachIndexed
+            val baseSp = if (idx == 0) 12.5f else 11.5f
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(baseSp))
+            btn.minWidth = sDp(20)
+            btn.minHeight = sDp(20)
+            btn.setPadding(sDp(2), sDp(1), sDp(2), sDp(1))
+            (btn.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                marginStart = sDp(2)
+                btn.layoutParams = this
+            }
+        }
+
+        topSpacerView?.let { v ->
+            (v.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = sDp(6)
+                v.layoutParams = this
+            }
+        }
+
+        expandedRow?.let { d ->
+            (d.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                topMargin = sDp(2)
+                d.layoutParams = this
+            }
+        }
+
+        splitRowView?.let { row ->
+            (row.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                bottomMargin = sDp(3)
+                row.layoutParams = this
+            }
+        }
+
+        downPctText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(8.0f))
+            tv.setPadding(0, 0, sDp(4), 0)
+        }
+
+        sentimentBar?.let { bar ->
+            (bar.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = sDp(54)
+                height = sDp(5)
+                bar.layoutParams = this
+            }
+            bar.progressDrawable = buildSplitBarDrawable()
+        }
+
+        upPctText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(8.0f))
+            tv.setPadding(sDp(4), 0, 0, 0)
+        }
+
+        infoRowView?.let { row ->
+            (row.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                topMargin = sDp(1)
+                row.layoutParams = this
+            }
+        }
+
+        brandRowView?.setPadding(sDp(1), 0, sDp(4), 0)
+
+        fxPrefixText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.2f))
+            (tv.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                marginEnd = sDp(2.5f)
+                tv.layoutParams = this
+            }
+        }
+
+        brandRajonText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.6f))
+            tv.setShadowLayer(sDp(4).toFloat(), 0f, 0f, currentBrandColor)
+        }
+
+        aiBotSuffixText?.let { tv ->
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.0f))
+            (tv.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                marginStart = sDp(2.5f)
+                tv.layoutParams = this
+            }
+        }
+
+        bottomSpacerView?.let { v ->
+            (v.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = sDp(5)
+                v.layoutParams = this
+            }
+        }
+
+        scanNowBtn?.let { btn ->
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.4f))
+            btn.background = roundedBg(COLOR_GOLD, Color.TRANSPARENT, sDp(3).toFloat(), 0)
+            btn.setPadding(sDp(5), sDp(2), sDp(5), sDp(2))
+            (btn.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                marginEnd = sDp(4)
+                btn.layoutParams = this
+            }
+        }
+
+        pauseBtn?.let { btn ->
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, sSp(7.4f))
+            btn.background = roundedBg(COLOR_GRAPHITE, COLOR_GOLD_DIM, sDp(3).toFloat(), sDp(1))
+            btn.setPadding(sDp(5), sDp(2), sDp(5), sDp(2))
+        }
+
+        zoomPctBtn?.text = "${(overlayScale * 100f).roundToInt()}%"
+
+        if (restartBounce && overlayAnimators.isNotEmpty()) {
+            startBounceAnimators()
+        }
+
+        root.requestLayout()
+        overlayParams?.let { params ->
+            runCatching { windowManager?.updateViewLayout(root, params) }
+        }
+    }
+
+    private fun toggleZoomBar() {
+        val bar = zoomBar ?: return
+        if (bar.visibility == View.VISIBLE) {
+            hideZoomBar()
+        } else {
+            showZoomBarTemporarily()
+        }
+    }
+
+    private fun showZoomBarTemporarily() {
+        val bar = zoomBar ?: return
+        zoomPctBtn?.text = "${(overlayScale * 100f).roundToInt()}%"
+        if (bar.visibility != View.VISIBLE) {
+            bar.visibility = View.VISIBLE
+            overlayRoot?.let { root ->
+                overlayParams?.let { params ->
+                    runCatching { windowManager?.updateViewLayout(root, params) }
+                }
+            }
+        }
+        scheduleHideZoomBar()
+    }
+
+    private fun scheduleHideZoomBar() {
+        mainHandler.removeCallbacks(hideZoomBarRunnable)
+        mainHandler.postDelayed(hideZoomBarRunnable, ZOOM_BAR_AUTO_HIDE_MS)
+    }
+
+    private fun hideZoomBar() {
+        mainHandler.removeCallbacks(hideZoomBarRunnable)
+        val bar = zoomBar ?: return
+        if (bar.visibility != View.GONE) {
+            bar.visibility = View.GONE
+            overlayRoot?.let { root ->
+                overlayParams?.let { params ->
+                    runCatching { windowManager?.updateViewLayout(root, params) }
+                }
+            }
         }
     }
 
@@ -754,30 +1379,56 @@ class ScreenScannerService : Service() {
         var initialY = 0
         var touchStartX = 0f
         var touchStartY = 0f
-        var moved = false
+
+        gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    toggleCollapse()
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    toggleZoomBar()
+                    return true
+                }
+            },
+        )
 
         target.setOnTouchListener { _, event ->
-            when (event.action) {
+            if (event.pointerCount >= 2 || isPinching) {
+                scaleDetector?.onTouchEvent(event)
+                if (event.actionMasked == MotionEvent.ACTION_UP ||
+                    event.actionMasked == MotionEvent.ACTION_CANCEL
+                ) {
+                    if (isPinching) {
+                        isPinching = false
+                        persistOverlayScale()
+                        applyOverlayScale(restartBounce = true)
+                        scheduleHideZoomBar()
+                    }
+                }
+                return@setOnTouchListener true
+            }
+
+            gestureDetector?.onTouchEvent(event)
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     initialX = params.x
                     initialY = params.y
                     touchStartX = event.rawX
                     touchStartY = event.rawY
-                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - touchStartX).toInt()
                     val dy = (event.rawY - touchStartY).toInt()
-                    if (abs(dx) > 6 || abs(dy) > 6) moved = true
-                    params.x = initialX + dx
-                    params.y = initialY + dy
-                    runCatching { windowManager?.updateViewLayout(target, params) }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        toggleCollapse()
+                    if (abs(dx) > 4 || abs(dy) > 4) {
+                        params.x = initialX + dx
+                        params.y = initialY + dy
+                        runCatching { windowManager?.updateViewLayout(target, params) }
                     }
                     true
                 }
@@ -803,8 +1454,9 @@ class ScreenScannerService : Service() {
         ScreenScannerBus.setPaused(isPaused)
         pauseBtn?.text = if (isPaused) "AUTO" else "PAUSE"
         if (isPaused) {
+            lastDotColor = COLOR_AMBER
             statusText?.text = "Manual mode • tap SCAN"
-            statusDot?.background = roundedBg(COLOR_AMBER, Color.TRANSPARENT, dp(4).toFloat(), 0)
+            statusDot?.background = roundedBg(COLOR_AMBER, Color.TRANSPARENT, sDp(3).toFloat(), 0)
         } else {
             stabilizer.reset()
             statusText?.text = "Auto 1s • scanning"
@@ -818,36 +1470,49 @@ class ScreenScannerService : Service() {
             SignalType.SELL -> COLOR_SELL
             SignalType.WAIT -> COLOR_WAIT
         }
+        lastAccentColor = accentColor
+        lastBadgeColor = accentColor
+        lastDotColor = accentColor
+
         val arrow = when (result.signal) {
             SignalType.BUY -> "▲ "
             SignalType.SELL -> "▼ "
             SignalType.WAIT -> "● "
         }
         directionBadge?.text = "$arrow${result.signal.poDirectionLabel}"
-        directionBadge?.background = roundedBg(accentColor, Color.TRANSPARENT, dp(5).toFloat(), 0)
+        directionBadge?.background = roundedBg(accentColor, Color.TRANSPARENT, sDp(3).toFloat(), 0)
         directionBadge?.setTextColor(COLOR_OBSIDIAN)
 
         scoreText?.text = if (result.score > 0) "${result.score}%" else "--%"
         val hasBars = result.trendLabel != "NO CHART" && result.candleColumnsDetected > 0
         downPctText?.text = if (hasBars) "${result.bearishPct}% DOWN" else "--% DOWN"
         upPctText?.text = if (hasBars) "UP ${result.bullishPct}%" else "UP --%"
-        statusDot?.background = roundedBg(accentColor, Color.TRANSPARENT, dp(4).toFloat(), 0)
+        statusDot?.background = roundedBg(accentColor, Color.TRANSPARENT, sDp(3).toFloat(), 0)
         statusText?.text = result.statusMessage
         sentimentBar?.progress = if (hasBars) result.bearishPct.coerceIn(5, 95) else 50
 
-        overlayRoot?.background = roundedBg(COLOR_OBSIDIAN, accentColor, dp(10).toFloat(), dp(1.2f))
+        overlayRoot?.background = roundedBg(COLOR_OBSIDIAN, accentColor, sDp(7).toFloat(), sDp(1))
     }
 
     private fun removeOverlay() {
+        stopOverlayAnimations()
         overlayRoot?.let { view ->
             runCatching { windowManager?.removeView(view) }
         }
         overlayRoot = null
         overlayParams = null
         expandedRow = null
+        splitRowView = null
+        infoRowView = null
+        brandRowView = null
+        topSpacerView = null
+        bottomSpacerView = null
         statusDot = null
         directionBadge = null
         scoreText = null
+        fxPrefixText = null
+        brandRajonText = null
+        aiBotSuffixText = null
         statusText = null
         downPctText = null
         upPctText = null
@@ -857,6 +1522,14 @@ class ScreenScannerService : Service() {
         pauseBtn = null
         collapseBtn = null
         closeBtn = null
+        zoomBar = null
+        zoomMinusBtn = null
+        zoomPctBtn = null
+        zoomPlusBtn = null
+        zoomDoneBtn = null
+        scaleDetector = null
+        gestureDetector = null
+        isPinching = false
         hasCachedFrame = false
     }
 
@@ -940,12 +1613,12 @@ class ScreenScannerService : Service() {
     private fun buildSplitBarDrawable(): android.graphics.drawable.Drawable {
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(3).toFloat()
+            cornerRadius = sDp(3).toFloat()
             setColor(COLOR_BUY)
         }
         val fg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(3).toFloat()
+            cornerRadius = sDp(3).toFloat()
             setColor(COLOR_SELL)
         }
         val clip = android.graphics.drawable.ClipDrawable(fg, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL)
@@ -968,6 +1641,9 @@ class ScreenScannerService : Service() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun dp(value: Float): Int = max(1, (value * resources.displayMetrics.density).toInt())
+    private fun sDp(value: Int): Int = max(1, (value * resources.displayMetrics.density * overlayScale).toInt())
+    private fun sDp(value: Float): Int = max(1, (value * resources.displayMetrics.density * overlayScale).toInt())
+    private fun sSp(value: Float): Float = (value * overlayScale).coerceAtLeast(5f)
 
     private fun readParcelableIntent(source: Intent, key: String): Intent? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -987,6 +1663,14 @@ class ScreenScannerService : Service() {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
 
+        private const val PREFS_NAME = "screen_scanner_prefs"
+        private const val KEY_OVERLAY_SCALE = "overlay_scale"
+        private const val DEFAULT_OVERLAY_SCALE = 1.0f
+        private const val MIN_OVERLAY_SCALE = 0.70f
+        private const val MAX_OVERLAY_SCALE = 2.20f
+        private const val ZOOM_STEP = 0.15f
+        private const val ZOOM_BAR_AUTO_HIDE_MS = 6_000L
+
         private const val CHANNEL_ID = "screen_scanner_channel"
         private const val NOTIFICATION_ID = 4401
         private const val SCAN_INTERVAL_MS = 1_100L
@@ -1001,6 +1685,16 @@ class ScreenScannerService : Service() {
         private val COLOR_GOLD_DIM = Color.parseColor("#88F5C542")
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#FFF1F5F9")
         private val COLOR_TEXT_SECONDARY = Color.parseColor("#FF94A3B8")
+        private val BRIGHT_PALETTE = intArrayOf(
+            Color.parseColor("#FF00E676"), // Bright Neon Green
+            Color.parseColor("#FFFFD600"), // Bright Gold Yellow
+            Color.parseColor("#FF00E5FF"), // Electric Cyan
+            Color.parseColor("#FFFF4081"), // Bright Pink
+            Color.parseColor("#FFFF9100"), // Vivid Orange
+            Color.parseColor("#FF7C4DFF"), // Bright Violet
+            Color.parseColor("#FF76FF03"), // Lime Flash
+            Color.parseColor("#FF40C4FF"), // Sky Glow
+        )
 
         fun canDrawOverlays(context: Context): Boolean = Settings.canDrawOverlays(context)
 

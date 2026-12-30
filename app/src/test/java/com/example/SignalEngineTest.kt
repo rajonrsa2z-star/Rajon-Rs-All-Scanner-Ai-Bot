@@ -107,11 +107,21 @@ class SignalEngineTest {
     }
 
     @Test
-    fun malaysiaClockFormatsHhMmSsAmPm() {
-        // 2026-12-22 12:42:27 UTC == 2026-12-22 08:42:27 PM MYT (UTC+8)
+    fun deviceClockFormatsHhMmSsAmPmForCurrentTimezone() {
+        // 2026-12-22 12:42:27 UTC == 06:42:27 PM BDT (UTC+6) == 08:42:27 PM MYT (UTC+8)
         val utcMillis = 1797943347000L
-        assertEquals("08:42:27 PM", com.example.data.formatClock(utcMillis))
-        assertEquals("8:42:27 PM", com.example.data.formatShortTime(utcMillis))
+        val originalTz = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Dhaka"))
+            assertEquals("06:42:27 PM", com.example.data.formatClock(utcMillis))
+            assertEquals("6:42:27 PM", com.example.data.formatShortTime(utcMillis))
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kuala_Lumpur"))
+            assertEquals("08:42:27 PM", com.example.data.formatClock(utcMillis))
+            assertEquals("8:42:27 PM", com.example.data.formatShortTime(utcMillis))
+        } finally {
+            java.util.TimeZone.setDefault(originalTz)
+        }
     }
 
     @Test
